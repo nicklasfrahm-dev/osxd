@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -299,9 +298,10 @@ type result struct {
 	title  string
 	detail string
 	icon   func(*gtk.Image)
-	open   []string // command that opens the result
-	copy   string   // text to copy to the clipboard instead of opening
-	link   string   // http(s) page to preview while the row is selected
+	app    string // desktop file ID of the app to launch
+	uri    string // URI to open in its default handler
+	copy   string // text to copy to the clipboard instead of opening
+	link   string // http(s) page to preview while the row is selected
 }
 
 type launcher struct {
@@ -578,7 +578,7 @@ func (l *launcher) search(query string) []result {
 			title:  "Open " + q,
 			detail: link,
 			icon:   iconName("web-browser"),
-			open:   []string{"gio", "open", link},
+			uri:    link,
 			link:   preview,
 		})
 	}
@@ -596,7 +596,7 @@ func (l *launcher) search(query string) []result {
 		title:  fmt.Sprintf("Search the web for \u201c%s\u201d", q),
 		detail: engine,
 		icon:   iconName("system-search"),
-		open:   []string{"gio", "open", search},
+		uri:    search,
 	})
 	return out
 }
@@ -614,8 +614,7 @@ func appResult(a apps.App) result {
 				img.SetFromIconName("application-x-executable")
 			}
 		},
-		// `gio launch` honours Terminal=, DBusActivatable and field codes.
-		open: []string{"gio", "launch", a.Path},
+		app: a.ID,
 	}
 }
 
@@ -635,7 +634,7 @@ func fileResults(paths []string, limit int) []result {
 		if home != "" && (dir == home || strings.HasPrefix(dir, home+"/")) {
 			dir = "~" + strings.TrimPrefix(dir, home)
 		}
-		r := result{title: filepath.Base(p), detail: dir, open: []string{"gio", "open", p}}
+		r := result{title: filepath.Base(p), detail: dir, uri: gio.NewFileForPath(p).URI()}
 		if info.IsDir() {
 			r.icon = iconName("folder")
 		} else {
@@ -726,14 +725,29 @@ func (l *launcher) launchSelected() {
 		l.hide()
 		return
 	}
-	l.hide()
-	cmd := exec.Command(r.open[0], r.open[1:]...)
-	if err := cmd.Start(); err != nil {
+	// Launch while the window still has focus: on Wayland the launch
+	// context can only obtain an activation token for a focused surface,
+	// and without one GNOME keeps the opened window from coming forward.
+	if err := l.open(r); err != nil {
 		fmt.Fprintln(os.Stderr, "open failed:", err)
-		return
 	}
-	go cmd.Wait() // reap it so the resident daemon collects no zombies
+	l.hide()
+}
 
+// open launches r's app or URI in-process, so that GIO hands the launch
+// context's activation token to the app, also when it is D-Bus activated.
+// GIO honours Terminal=, DBusActivatable and field codes.
+func (l *launcher) open(r result) error {
+	ctx := &l.entry.Display().AppLaunchContext().AppLaunchContext
+	if r.uri != "" {
+		return gio.AppInfoLaunchDefaultForURI(r.uri, ctx)
+	}
+	for _, info := range gio.AppInfoGetAll() {
+		if info.ID() == r.app {
+			return info.Launch(nil, ctx)
+		}
+	}
+	return fmt.Errorf("%s is no longer installed", r.app)
 }
 
 func hasArg(flag string) bool {
